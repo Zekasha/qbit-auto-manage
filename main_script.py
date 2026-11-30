@@ -21,7 +21,7 @@ def get_total_space_gb(path):
     total, used, free = shutil.disk_usage(path)
     return total / (1024**3)
 
-MIN_FREE_SPACE_GB = get_total_space_gb(DRIVE_PATH)
+MIN_FREE_SPACE_GB = get_total_space_gb(DRIVE_PATH)*0.05
 
 # распределение по категориям
 CAT_HYPE = 'hype'
