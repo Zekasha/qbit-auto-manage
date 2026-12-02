@@ -1,21 +1,31 @@
 import os
+import sys
 import re
 import time
 import shutil
 import logging
 import qbittorrentapi
+from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dashboard import start_dashboard, update_and_get_history
+
+# Загружаем настройки из .env (файл ищется рядом с этим скриптом)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
+
 
 # ================= НАСТРОЙКИ =================
-QBIT_HOST = 'localhost'
-QBIT_PORT = 8080
-QBIT_USER = 'SECRET'
-QBIT_PASS = 'SECRET'
-#Напоминание: используйте только надёжные пароли не выкладывайте свои пароли в сеть 
+QBIT_HOST = os.getenv('QBIT_HOST', 'localhost')
+QBIT_PORT = int(os.getenv('QBIT_PORT', '8080'))
+QBIT_USER = os.getenv('QBIT_USER', '')
+QBIT_PASS = os.getenv('QBIT_PASS', '')
 
-DRIVE_PATH = 'D:\\' #Ваш диск, на котором лежат торренты, нужен для определяния остатка свободного места
+DRIVE_PATH = os.getenv('DRIVE_PATH', 'D:\\') #Ваш диск, на котором лежат торренты, нужен для определяния остатка свободного места
 
 # Папка для резервного экспорта .torrent файлов при старте скрипта
-EXPORT_DIR = r'D:\torrentfiles'
+EXPORT_DIR = os.getenv('EXPORT_DIR', 'D:\\torrentfiles')
+
+# Порт веб-дашборда
+DASHBOARD_PORT = int(os.getenv('DASHBOARD_PORT', '5050'))
 
 def get_total_space_gb(path):
     total, used, free = shutil.disk_usage(path)
@@ -35,14 +45,14 @@ RARE_SPEED_LIMIT = 100 * 1024       # 100 КБ/с
 BALLAST_SPEED_LIMIT = 500 * 1024    # 0.5 МБ/с
 HYPE_SPEED_LIMIT = 1500 * 1024      # 1.5 МБ/с
 
-CHECK_INTERVAL_SECONDS = 3600       # Интервал проверки — 1 час (3600 секунд)
+CHECK_INTERVAL_SECONDS = 900       # Интервал проверки — 15 минут (900 секунд)
 
 # определение папки для логов (сохраняются в ту же директорию, где лежит скрипт)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_PATH = os.path.join(SCRIPT_DIR, 'qbit_auto.log')
+LOG_PATH = os.path.join(SCRIPT_DIR + "\\logs", 'qbit_auto.log')
 # =============================================
 
-
+#конфиг логирования
 logging.basicConfig(
     filename=LOG_PATH,
     level=logging.INFO,
@@ -51,14 +61,14 @@ logging.basicConfig(
     encoding='utf-8'
 )
 
-
+#очищает имя файла от лишнего мусора
 def sanitize_filename(name):
     """Очищает имя торрента от запрещённых в Windows символов для имени файла."""
     cleaned = re.sub(r'[<>:"/\\|?*]', '_', name).strip()
     # Ограничиваем длину имени файла, чтобы не упереться в лимит путей Windows (260 символов)
     return cleaned[:150]
 
-
+#функция экспорта торрент файлов в EXPORT_DIR
 def export_torrent_files(qbt):
     """Единожды при старте сохраняет все .torrent файлы в EXPORT_DIR, если их там ещё нет."""
     os.makedirs(EXPORT_DIR, exist_ok=True)
@@ -86,12 +96,12 @@ def export_torrent_files(qbt):
     logging.info(f"Экспорт .torrent завершён. Новых файлов сохранено: {exported_count}.")
     print(f"Экспорт .torrent завершён. Новых файлов сохранено: {exported_count}.")
 
-
+#получает диск, возвращает оставшееся в нём свободное место
 def get_free_space_gb(path):
     total, used, free = shutil.disk_usage(path)
     return free / (1024**3)
 
-
+#присваивает настройки согласно категории
 def assign_settings(t,target_cat):
     try:
         if target_cat == CAT_RARE:                              #Редкие: Лимит раздачи 0.1МБС, суперсид включён
@@ -142,10 +152,6 @@ def process_torrents(qbt):
         # 1. Категория «Личное»
         # если сидов меньше пяти, то включаем суперсид.
         if t.category == CAT_PERSONAL: 
-            if seeders < 3 and not t.super_seeding:
-                t.set_super_seeding(enable=True)
-            elif seeders >= 3 and t.super_seeding:
-                t.set_super_seeding(enable=False)
             continue
 
         # 3. Категория «Хайп»
@@ -195,8 +201,12 @@ def process_torrents(qbt):
                 logging.info(f"[Очистка места] Удаляю ({t.category}): {t.name}")
                 qbt.torrents_delete(delete_files=True, torrent_hashes=t.hash)
             time.sleep(5) #даём 5 секунд на удаление торрента
+    transfer = qbt.transfer_info()
+    alltime_ul = getattr(transfer, 'alltime_ul', 0) or sum(t.uploaded for t in torrents)
+    update_and_get_history(alltime_ul)
 
 
+# подключается к кубиту
 def connect_qbit():
     qbt = qbittorrentapi.Client(
         host=QBIT_HOST,
@@ -223,6 +233,16 @@ def main():
         except Exception as e:
             logging.warning(f"Ожидание запуска qBittorrent для экспорта .torrent: {e}")
             time.sleep(30)
+    
+    # Запускаем дешборд
+    start_dashboard(
+    connect_func=connect_qbit,
+    process_func=process_torrents,
+    drive_path=DRIVE_PATH,
+    min_free_gb=MIN_FREE_SPACE_GB,
+    log_path=LOG_PATH,
+    port=DASHBOARD_PORT
+    )
 
     # Основной почасовой цикл
     while True:

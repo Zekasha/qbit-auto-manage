@@ -1,0 +1,47 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ===== Виртуальные окружения =====
+.venv/
+venv/
+env/
+ENV/
+
+# ===== Секреты и локальная конфигурация =====
+.env
+.env.*
+!.env.example
+*.local
+
+# ===== Логи и сгенерированные данные =====
+logs/
+*.log
+stats_history.json
+
+# ===== Тесты и кэши =====
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== IDE / редакторы =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ===== Windows =====
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
