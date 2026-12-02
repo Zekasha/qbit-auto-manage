@@ -9,4 +9,8 @@ python-dotenv==1.2.4
 
 # Трей-иконка
 pystray==0.19.5
-Pillow==12.1.0
+
+# Pillow: 13.x требует Python 3.11+, для 3.10 остаётся 12.1.
+# Обе версии имеют готовые wheel под поддерживаемые Python.
+Pillow==13.0.0; python_version >= "3.11"
+Pillow==12.1.0; python_version < "3.11"

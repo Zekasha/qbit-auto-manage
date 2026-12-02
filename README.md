@@ -9,7 +9,7 @@
 | Что | Версия / примечание |
 |---|---|
 | ОС | Windows 10/11 (скрипт использует `shutil.disk_usage` и пути вида `D:\`) |
-| Python | 3.10 или новее (проверено на 3.14) |
+| Python | 3.10–3.15, 64-bit (проверено на 3.14). Версия Pillow подбирается автоматически под Python |
 | qBittorrent | запущен, включён Web UI |
 | Диск | тот, где лежат торренты (`DRIVE_PATH`), с правом записи |
 | Свободное место | под `.venv` (~100 МБ с учётом Pillow) и папку экспорта `.torrent` |
@@ -37,11 +37,14 @@ cd C:\codes\qbittorrentscript_test
 
 Скрипт сам:
 
-1. проверит, что Python есть в PATH и его версия ≥ 3.10;
-2. создаст `.venv` (если окружения нет);
-3. обновит `pip` и установит зависимости из `requirements.txt`;
-4. создаст `.env` из `.env.example`, если файла ещё нет;
-5. создаст ярлык `qBit-AutoManager.lnk` для запуска без консоли.
+1. проверит, что Python есть в PATH, его версия в диапазоне 3.10–3.15 и разрядность 64-bit;
+2. покажет, найдены ли Visual C++ Build Tools и VC++ runtime (с подсказкой, если чего-то нет);
+3. создаст `.venv` (если окружения нет);
+4. обновит `pip` и установит зависимости **только из готовых wheel** (`--only-binary=:all:`), без компиляции;
+5. создаст `.env` из `.env.example`, если файла ещё нет;
+6. создаст ярлык `qBit-AutoManager.lnk` для запуска без консоли.
+
+Если готового wheel для текущей версии Python нет, `setup.bat` не будет молча пытаться собрать пакет и падать с ошибкой про C++ — он покажет версию Python и конкретные варианты решения (поставить Python 3.12/3.13 или Visual C++ Build Tools).
 
 После завершения откройте `.env` и заполните `QBIT_USER` / `QBIT_PASS` (см. следующий раздел).
 
@@ -249,6 +252,8 @@ pip install --upgrade -r requirements.txt
 | Симптом | Причина / решение |
 |---|---|
 | `python не является внутренней командой` | Python не в PATH — переустановите с галочкой «Add Python to PATH» |
+| `Microsoft Visual C++ 14.0 or greater is required` | Для текущей версии Python нет готового wheel, pip пытается собрать пакет. Используйте 64-bit Python 3.12–3.15 (`setup.bat --force`) или поставьте Build Tools for Visual Studio с workload «Desktop development with C++» и Windows SDK |
+| `This Python version is too new` в setup.bat | Python 3.16+ пока не поддерживается зависимостями. Поставьте Python 3.12–3.15 |
 | `Activate.ps1 cannot be loaded` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
 | `Login failed` / 403 от qBittorrent | Не совпадают логин/пароль или не включён Web UI; проверьте `http://localhost:8080` |
 | `Connection refused` при старте | qBittorrent не запущен или другой `QBIT_PORT`; скрипт будет ждать и повторять попытку |
