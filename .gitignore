@@ -40,6 +40,9 @@ htmlcov/
 *.swo
 *~
 
+# ===== Ярлыки Windows =====
+*.lnk
+
 # ===== Windows =====
 Thumbs.db
 ehthumbs.db

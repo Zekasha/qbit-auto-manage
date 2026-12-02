@@ -219,21 +219,32 @@ def connect_qbit():
     return qbt
 
 
-def main():
+def main(stop_event=None):
     logging.info("Скрипт автоуправления торрентами запущен.")
     print("Скрипт автоуправления торрентами запущен.")
-    time.sleep(5)
+    if stop_event is not None:
+        if stop_event.wait(5):
+            return
+    else:
+        time.sleep(5)
 
     # Ждём первого успешного подключения к qBittorrent, чтобы выполнить разовый экспорт
     exported_on_startup = False
     while not exported_on_startup:
+        if stop_event is not None and stop_event.is_set():
+            logging.info("Получен сигнал остановки до подключения к qBittorrent.")
+            return
         try:
             qbt = connect_qbit()
             export_torrent_files(qbt)
             exported_on_startup = True
         except Exception as e:
             logging.warning(f"Ожидание запуска qBittorrent для экспорта .torrent: {e}")
-            time.sleep(30)
+            if stop_event is not None:
+                if stop_event.wait(30):
+                    return
+            else:
+                time.sleep(30)
     
     # Запускаем дешборд
     start_dashboard(
@@ -247,13 +258,21 @@ def main():
 
     # Основной почасовой цикл
     while True:
+        if stop_event is not None and stop_event.is_set():
+            break
         try:
             qbt = connect_qbit()
             process_torrents(qbt)
         except Exception as e:
             logging.error(f"Ошибка в основном цикле: {e}")
 
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        if stop_event is not None:
+            if stop_event.wait(CHECK_INTERVAL_SECONDS):
+                break
+        else:
+            time.sleep(CHECK_INTERVAL_SECONDS)
+
+    logging.info("Скрипт автоуправления торрентами остановлен.")
 
 if __name__ == '__main__':
     main()

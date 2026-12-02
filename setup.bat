@@ -30,13 +30,13 @@ if errorlevel 1 (
 
 if /i "%~1"=="--force" (
     if exist ".venv" (
-        echo [1/4] Removing old .venv ...
+        echo [1/5] Removing old .venv ...
         rmdir /s /q ".venv"
     )
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/4] Creating virtual environment .venv ...
+    echo [1/5] Creating virtual environment .venv ...
     %PYTHON% -m venv .venv
     if errorlevel 1 (
         echo [ERROR] Failed to create .venv
@@ -45,18 +45,18 @@ if not exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
 ) else (
-    echo [1/4] .venv already exists, reusing it.
+    echo [1/5] .venv already exists, reusing it.
 )
 
-echo [2/4] Upgrading pip ...
+echo [2/5] Upgrading pip ...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 if errorlevel 1 goto :pip_error
 
-echo [3/4] Installing dependencies from requirements.txt ...
+echo [3/5] Installing dependencies from requirements.txt ...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :pip_error
 
-echo [4/4] Checking .env ...
+echo [4/5] Checking .env ...
 if exist ".env" (
     echo .env already exists, leaving it unchanged.
 ) else if exist ".env.example" (
@@ -67,8 +67,15 @@ if exist ".env" (
     echo [WARNING] Neither .env nor .env.example found.
 )
 
+echo [5/5] Creating qBit-AutoManager.lnk ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "create_shortcut.ps1"
+if errorlevel 1 (
+    echo [WARNING] Could not create the shortcut. You can still use runscript.bat.
+)
+
 echo.
-echo Done. Start the app with runscript.bat
+echo Done. Start the app with qBit-AutoManager.lnk
+echo For a console with logs use runscript.bat
 echo.
 pause
 exit /b 0
