@@ -98,7 +98,7 @@ notepad .env
 ```ini
 QBIT_HOST=localhost
 QBIT_PORT=8080
-QBIT_USER=DaniilAKAroot
+QBIT_USER=ваш_юзер
 QBIT_PASS=ваш_пароль
 DRIVE_PATH=D:\
 EXPORT_DIR=D:\torrentfiles
