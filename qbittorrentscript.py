@@ -50,6 +50,7 @@ CHECK_INTERVAL_SECONDS = 900       # Интервал проверки — 15 м
 # определение папки для логов (сохраняются в ту же директорию, где лежит скрипт)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(SCRIPT_DIR + "\\logs", 'qbit_auto.log')
+os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
 # =============================================
 
 #конфиг логирования
