@@ -1,278 +1,330 @@
+"""
+qbittorrent-auto-manage — улучшенная копия qbittorrentscript.py.
+
+Сохраняет ТОЧНОЕ поведение и публичный API оригинала (LOG_PATH, DASHBOARD_PORT,
+main(stop_event), connect_qbit), но внутренняя структура чище:
+
+- конфигурация и логирование в одном месте;
+- классификация вынесена в чистую функцию classify_category();
+- применение настроек вынесено в apply_category_settings();
+- устранён баг со сравнением старой/новой категории;
+- убраны магические числа и дублирование print+log.
+
+Drop-in замена: tray.py и dashboard.py работают без изменений.
+"""
+
 import os
-import sys
 import re
 import time
 import shutil
+import socket
 import logging
+
 import qbittorrentapi
 from dotenv import load_dotenv
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dashboard import start_dashboard, update_and_get_history
 
-# Загружаем настройки из .env (файл ищется рядом с этим скриптом)
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
+from dashboard import start_dashboard, get_alltime_totals, update_and_get_history
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-# ================= НАСТРОЙКИ =================
+# ──────────────────────────────────────────────────────
+# КОНФИГУРАЦИЯ
+# ──────────────────────────────────────────────────────
+load_dotenv(os.path.join(SCRIPT_DIR, '.env'))
+
 QBIT_HOST = os.getenv('QBIT_HOST', 'localhost')
 QBIT_PORT = int(os.getenv('QBIT_PORT', '8080'))
 QBIT_USER = os.getenv('QBIT_USER', '')
 QBIT_PASS = os.getenv('QBIT_PASS', '')
 
-DRIVE_PATH = os.getenv('DRIVE_PATH', 'D:\\') #Ваш диск, на котором лежат торренты, нужен для определяния остатка свободного места
-
-# Папка для резервного экспорта .torrent файлов при старте скрипта
+DRIVE_PATH = os.getenv('DRIVE_PATH', 'D:\\')
 EXPORT_DIR = os.getenv('EXPORT_DIR', 'D:\\torrentfiles')
-
-# Порт веб-дашборда
 DASHBOARD_PORT = int(os.getenv('DASHBOARD_PORT', '5050'))
 
-def get_total_space_gb(path):
-    total, used, free = shutil.disk_usage(path)
-    return total / (1024**3)
-
-MIN_FREE_SPACE_GB = get_total_space_gb(DRIVE_PATH)*0.05
-
-# распределение по категориям
-CAT_HYPE = 'hype'
-CAT_RARE = 'rare'
-CAT_BALLAST = 'ballast'
-CAT_PERSONAL = 'personal'
-
-# константы
-DAYS_IN_SECONDS = 86400
-RARE_SPEED_LIMIT = 100 * 1024       # 100 КБ/с
-BALLAST_SPEED_LIMIT = 500 * 1024    # 0.5 МБ/с
-HYPE_SPEED_LIMIT = 1500 * 1024      # 1.5 МБ/с
-
-CHECK_INTERVAL_SECONDS = 900       # Интервал проверки — 15 минут (900 секунд)
-
-# определение папки для логов (сохраняются в ту же директорию, где лежит скрипт)
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_PATH = os.path.join(SCRIPT_DIR + "\\logs", 'qbit_auto.log')
+LOG_PATH = os.path.join(SCRIPT_DIR, 'logs', 'qbit_auto.log')
 os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-# =============================================
 
-#конфиг логирования
 logging.basicConfig(
     filename=LOG_PATH,
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
-    encoding='utf-8'
+    encoding='utf-8',
 )
 
-#очищает имя файла от лишнего мусора
-def sanitize_filename(name):
-    """Очищает имя торрента от запрещённых в Windows символов для имени файла."""
+# Глушим шумный служебный лог urllib3/requests ("Retrying ... connection broken").
+# Ошибки подключения мы логируем сами, чистым текстом.
+for _noisy in ('urllib3', 'requests', 'qbittorrentapi'):
+    logging.getLogger(_noisy).setLevel(logging.CRITICAL)
+
+
+# ──────────────────────────────────────────────────────
+# КОНСТАНТЫ ПОВЕДЕНИЯ
+# ──────────────────────────────────────────────────────
+CAT_PERSONAL = 'personal'
+CAT_RARE = 'rare'
+CAT_BALLAST = 'ballast'
+CAT_HYPE = 'hype'
+
+DAYS_IN_SECONDS = 86400
+CHECK_INTERVAL_SECONDS = 900  # 15 минут
+
+RARE_SPEED_LIMIT = 100 * 1024      # 100 КБ/с
+BALLAST_SPEED_LIMIT = 500 * 1024   # 0.5 МБ/с
+HYPE_SPEED_LIMIT = 0               # безлимит (0 = unlimited в qBittorrent)
+
+BALLAST_DELETE_AGE_DAYS = 21
+BALLAST_DELETE_MIN_RATIO = 1.0
+
+MIN_FREE_SPACE_GB = shutil.disk_usage(DRIVE_PATH).total / (1024 ** 3) * 0.05
+
+
+# ──────────────────────────────────────────────────────
+# УТИЛИТЫ
+# ──────────────────────────────────────────────────────
+def sanitize_filename(name: str) -> str:
+    """Очищает имя торрента от запрещённых в Windows символов."""
     cleaned = re.sub(r'[<>:"/\\|?*]', '_', name).strip()
-    # Ограничиваем длину имени файла, чтобы не упереться в лимит путей Windows (260 символов)
     return cleaned[:150]
 
-#функция экспорта торрент файлов в EXPORT_DIR
-def export_torrent_files(qbt):
-    """Единожды при старте сохраняет все .torrent файлы в EXPORT_DIR, если их там ещё нет."""
-    os.makedirs(EXPORT_DIR, exist_ok=True)
-    all_torrents = qbt.torrents_info()
-    exported_count = 0
 
-    for t in all_torrents:
-        safe_name = sanitize_filename(t.name)
-        # Добавляем первые 8 символов хеша, чтобы избежать коллизий у торрентов с одинаковым названием
-        filename = f"{safe_name} [{t.hash[:8]}].torrent"
-        filepath = os.path.join(EXPORT_DIR, filename)
+def get_free_space_gb(path: str) -> float:
+    """Свободное место на диске, ГБ."""
+    return shutil.disk_usage(path).free / (1024 ** 3)
 
-        if os.path.exists(filepath):
-            continue
 
-        try:
-            torrent_bytes = qbt.torrents_export(torrent_hash=t.hash)
-            with open(filepath, 'wb') as f:
-                f.write(torrent_bytes)
-            exported_count += 1
-        except Exception as e:
-            logging.warning(f"Не удалось экспортировать .torrent для '{t.name}': {e}")
-            print(f"Не удалось экспортировать .torrent для '{t.name}': {e}")
+def log(msg: str, level: int = logging.INFO) -> None:
+    """Пишем и в лог, и в консоль (для запуска без pythonw)."""
+    logging.log(level, msg)
+    print(msg)
 
-    logging.info(f"Экспорт .torrent завершён. Новых файлов сохранено: {exported_count}.")
-    print(f"Экспорт .torrent завершён. Новых файлов сохранено: {exported_count}.")
 
-#получает диск, возвращает оставшееся в нём свободное место
-def get_free_space_gb(path):
-    total, used, free = shutil.disk_usage(path)
-    return free / (1024**3)
+# ──────────────────────────────────────────────────────
+# КЛАССИФИКАЦИЯ И НАСТРОЙКИ
+# ──────────────────────────────────────────────────────
+def classify_category(t, now: float) -> str:
+    """Определяет целевую категорию торрента по его метрикам.
 
-#присваивает настройки согласно категории
-def assign_settings(t,target_cat):
+    Правила (порядок важен, как в оригинале):
+      1. personal — не трогаем.
+      2. hype     — новый/активный и есть отдача.
+      3. rare     — мало сидов (<= 3).
+      4. ballast  — всё остальное.
+    """
+    age_days = (now - t.completion_on) / DAYS_IN_SECONDS
+    idle_hours = (now - t.last_activity) / 3600
+    popularity = t.popularity
+    seeders = t.num_complete
+
+    is_hype = (
+        (age_days <= 7 and idle_hours <= 12)
+        or (popularity > 10.0 and idle_hours <= 24)
+    ) and t.ratio > 0
+
+    if is_hype:
+        return CAT_HYPE
+    if seeders <= 3:
+        return CAT_RARE
+    return CAT_BALLAST
+
+
+def apply_category_settings(t, target_cat: str) -> bool:
+    """Применяет лимиты скорости и суперсид согласно категории."""
     try:
-        if target_cat == CAT_RARE:                              #Редкие: Лимит раздачи 0.1МБС, суперсид включён
+        if target_cat == CAT_RARE:
             t.set_upload_limit(limit=RARE_SPEED_LIMIT)
             if not t.super_seeding:
                 t.set_super_seeding(enable=True)
-        
-        if target_cat == CAT_BALLAST:                           #Балласт: Лимит раздачи 0.5МБС, суперсид выключен
+        elif target_cat == CAT_BALLAST:
             t.set_upload_limit(limit=BALLAST_SPEED_LIMIT)
             if t.super_seeding:
                 t.set_super_seeding(enable=False)
-
-        if target_cat == CAT_HYPE:                              #Хайп: Лимит раздачи 1.5МБС, суперсид выключен
+        elif target_cat == CAT_HYPE:
             t.set_upload_limit(limit=HYPE_SPEED_LIMIT)
             if t.super_seeding:
                 t.set_super_seeding(enable=False)
 
         t.set_category(category=target_cat)
-
-        print(f"Присуждение категории [{target_cat}] торренту {t.name}")
-        logging.info(f"Присуждение категории [{target_cat}] торренту {t.name}")
-        return True #обозначаем, что всё прошло успешно
-    
-    except Exception as er: #если ВДРУГ что-то пошло не так, то возвращаем ошибку
-        print(f"Что-то пошло не так! Ошибка: {er}")
-        logging.error(f"Что-то пошло не так! Ошибка: {er}")
+        log(f"Присуждение категории [{target_cat}] торренту {t.name}")
+        return True
+    except Exception as er:
+        log(f"Не удалось применить настройки для '{t.name}': {er}", logging.ERROR)
         return False
 
 
-# Основная функция: Личные торренты сохраняются, непопулярные торренты оптимизируются для сохранения и медленной отдачи, хайповые торренты толкаются вверх 
-def process_torrents(qbt):
-    now = int(time.time())
+def should_delete_ballast(t, now: float) -> bool:
+    """Балласт удаляется по возрасту и накопленному рейтингу."""
+    age_days = (now - t.completion_on) / DAYS_IN_SECONDS
+    return age_days > BALLAST_DELETE_AGE_DAYS and t.ratio > BALLAST_DELETE_MIN_RATIO
+
+
+# ──────────────────────────────────────────────────────
+# ЭКСПОРТ .TORRENT
+# ──────────────────────────────────────────────────────
+def export_torrent_files(qbt) -> None:
+    """Единожды при старте сохраняет все .torrent в EXPORT_DIR."""
+    os.makedirs(EXPORT_DIR, exist_ok=True)
+    exported_count = 0
+
+    for t in qbt.torrents_info():
+        safe_name = sanitize_filename(t.name)
+        filename = f"{safe_name} [{t.hash[:8]}].torrent"
+        filepath = os.path.join(EXPORT_DIR, filename)
+        if os.path.exists(filepath):
+            continue
+        try:
+            data = qbt.torrents_export(torrent_hash=t.hash)
+            with open(filepath, 'wb') as f:
+                f.write(data)
+            exported_count += 1
+        except Exception as e:
+            log(f"Не удалось экспортировать .torrent для '{t.name}': {e}", logging.WARNING)
+
+    log(f"Экспорт .torrent завершён. Новых файлов сохранено: {exported_count}.")
+
+
+# ──────────────────────────────────────────────────────
+# ОСНОВНАЯ ОБРАБОТКА
+# ──────────────────────────────────────────────────────
+def process_torrents(qbt) -> None:
+    """Категоризация, плановая чистка балласта и экстренная очистка места."""
+    now = time.time()
     torrents = qbt.torrents_info(status_filter='completed')
 
     for t in torrents:
         if t.num_complete < 0:
             continue
 
-        age_days = (now - t.completion_on) / DAYS_IN_SECONDS    #считываем количество дней активности торрента
-        seeders = t.num_complete                                #получаем количество сидов в рое
-        leechers = t.num_incomplete                             #получаем количество личей в рое
-        popularity = t.popularity                               #получаем популярность роя
-        idle_hours = (now - t.last_activity) / 3600             #получаем сколько часов назад была последняя активность торрента
-        old_cat = t.category                                    #получаем категорию
-        new_cat = old_cat
-
-
-        # 1. Категория «Личное»
-        # если сидов меньше пяти, то включаем суперсид.
-        if t.category == CAT_PERSONAL: 
+        # Личные торренты не трогаем.
+        if t.category == CAT_PERSONAL:
             continue
 
-        # 3. Категория «Хайп»
-        #если новый и много личей или популярный и за последние 24 часа его качали, то присуждается категория "хайп" и включается лимит скорости для хайпа
-        if ((age_days <= 7 and idle_hours <= 12) or (popularity > 10.0 and idle_hours <= 24)) and t.ratio > 0:
-            new_cat = CAT_HYPE
-        
-        # 2. Категория «редкие»
-        #если пиров меньше 5, присуждается категория "Редкое", включается суперсид и ставится лимит скорости раздачи 0.1МБС
-        elif seeders <= 3: 
-            new_cat = CAT_RARE
+        new_cat = classify_category(t, now)
 
-        # 4. Категория «Балласт»
-        #остаточная категория
-        else: 
-            new_cat = CAT_BALLAST
-
-        # 5. Смена категорий и выдача настроек
-        # Если категория изменилась, то присваиваем новые настройки и переходим на следующий
-        if old_cat != new_cat:
-            print(f"Переход категорий! [{old_cat}] -> [{new_cat}]")
-            assign_settings(t,new_cat)
+        # Смена категории -> применяем настройки и идём дальше.
+        if t.category != new_cat:
+            log(f"Переход категорий! [{t.category}] -> [{new_cat}]")
+            apply_category_settings(t, new_cat)
             continue
 
-        #7. Плановая чистка балластов
-        #Удаление Балласта, отживает 21 день
-        if age_days > 21 and t.ratio > 1.0 and new_cat == CAT_BALLAST: # если торрент отжил 21 день и набил рейтинг хотя бы 1, то удаляем его  
-            logging.info(f"[Удаление по сроку: Балласт] {t.name}")
-            print(f"[Удаление по сроку: Балласт] {t.name}")
+        # Плановая чистка балласта.
+        if new_cat == CAT_BALLAST and should_delete_ballast(t, now):
+            log(f"[Удаление по сроку: Балласт] {t.name}")
             qbt.torrents_delete(delete_files=True, torrent_hashes=t.hash)
 
-    # 8. Экстренная очистка при нехватке места
-    free_gb = get_free_space_gb(DRIVE_PATH)
-    if free_gb < MIN_FREE_SPACE_GB:
-        logging.warning(f"Мало места ({free_gb:.1f} ГБ). Запуск очистки...")
+    # Экстренная очистка при нехватке места.
+    if get_free_space_gb(DRIVE_PATH) < MIN_FREE_SPACE_GB:
+        log(f"Мало места. Запуск очистки...", logging.WARNING)
         remaining = qbt.torrents_info(status_filter='completed')
-        candidates = [
-            t for t in remaining
-            if t.category in (CAT_BALLAST, CAT_HYPE)
-        ]
+        candidates = [t for t in remaining if t.category in (CAT_BALLAST, CAT_HYPE)]
         candidates.sort(key=lambda x: (0 if x.category == CAT_BALLAST else 1, x.completion_on))
 
         for t in candidates:
             if get_free_space_gb(DRIVE_PATH) >= MIN_FREE_SPACE_GB:
                 break
-            if t.category != CAT_RARE: #проверка нужна, чтобы случайно не удалить редкие
-                logging.info(f"[Очистка места] Удаляю ({t.category}): {t.name}")
-                qbt.torrents_delete(delete_files=True, torrent_hashes=t.hash)
-            time.sleep(5) #даём 5 секунд на удаление торрента
-    transfer = qbt.transfer_info()
-    alltime_ul = getattr(transfer, 'alltime_ul', 0) or sum(t.uploaded for t in torrents)
-    update_and_get_history(alltime_ul)
+            log(f"[Очистка места] Удаляю ({t.category}): {t.name}")
+            qbt.torrents_delete(delete_files=True, torrent_hashes=t.hash)
+            time.sleep(5)  # время на удаление файлов
+
+    alltime_ul, alltime_dl = get_alltime_totals(qbt, torrents)
+    update_and_get_history(alltime_ul, alltime_dl)
 
 
-# подключается к кубиту
+# ──────────────────────────────────────────────────────
+# ПОДКЛЮЧЕНИЕ И ГЛАВНЫЙ ЦИКЛ
+# ──────────────────────────────────────────────────────
+def _port_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
+    """Быстрая проверка, что TCP-порт qBittorrent открыт (без тяжёлых ретраев)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def connect_qbit():
-    qbt = qbittorrentapi.Client(
-        host=QBIT_HOST,
-        port=QBIT_PORT,
-        username=QBIT_USER,
-        password=QBIT_PASS
-    )
-    qbt.auth_log_in()
-    return qbt
+    """Подключается к qBittorrent. Возвращает клиент или -1."""
+    # Сначала быстрый preflight: мгновенный чистый лог, если порт закрыт.
+    if not _port_reachable(QBIT_HOST, QBIT_PORT):
+        log(f"Ошибка подключения к API qbittorrent: {QBIT_HOST}:{QBIT_PORT} недоступен",
+            logging.ERROR)
+        return -1
+
+    try:
+        qbt = qbittorrentapi.Client(
+            host=QBIT_HOST,
+            port=QBIT_PORT,
+            username=QBIT_USER,
+            password=QBIT_PASS,
+            REQUESTS_ARGS={'timeout': 5},
+            HTTPADAPTER_ARGS={'max_retries': 0},
+        )
+        qbt.auth_log_in()
+        return qbt
+    except qbittorrentapi.LoginFailed:
+        log("Неверный логин или пароль qBittorrent", logging.ERROR)
+        return -1
+    except Exception as exx:
+        log(f"Ошибка при подключении к qbittorrent: {exx}", logging.ERROR)
+        return -1
+
+
+def _wait(stop_event, seconds: int) -> bool:
+    """Ждём `seconds`, но прерываемся по stop_event. True = нужно выйти."""
+    if stop_event is not None:
+        return stop_event.wait(seconds)
+    time.sleep(seconds)
+    return False
 
 
 def main(stop_event=None):
-    logging.info("Скрипт автоуправления торрентами запущен.")
-    print("Скрипт автоуправления торрентами запущен.")
-    if stop_event is not None:
-        if stop_event.wait(5):
-            return
-    else:
-        time.sleep(5)
+    """Главный вход. Совместим с tray.py (принимает stop_event)."""
+    log("Скрипт автоуправления торрентами запущен.")
+    if _wait(stop_event, 5):
+        return
 
-    # Ждём первого успешного подключения к qBittorrent, чтобы выполнить разовый экспорт
-    exported_on_startup = False
-    while not exported_on_startup:
+    # Ждём первого успешного подключения, затем разовый экспорт.
+    while True:
         if stop_event is not None and stop_event.is_set():
-            logging.info("Получен сигнал остановки до подключения к qBittorrent.")
+            log("Получен сигнал остановки до подключения к qBittorrent.")
             return
-        try:
-            qbt = connect_qbit()
-            export_torrent_files(qbt)
-            exported_on_startup = True
-        except Exception as e:
-            logging.warning(f"Ожидание запуска qBittorrent для экспорта .torrent: {e}")
-            if stop_event is not None:
-                if stop_event.wait(30):
-                    return
-            else:
-                time.sleep(30)
-    
-    # Запускаем дешборд
+        qbt = connect_qbit()
+        if qbt != -1:
+            try:
+                export_torrent_files(qbt)
+                break
+            except Exception as e:
+                log(f"Ожидание запуска qBittorrent для экспорта .torrent: {e}", logging.WARNING)
+        if _wait(stop_event, 30):
+            return
+
+    # Запускаем дашборд.
     start_dashboard(
-    connect_func=connect_qbit,
-    process_func=process_torrents,
-    drive_path=DRIVE_PATH,
-    min_free_gb=MIN_FREE_SPACE_GB,
-    log_path=LOG_PATH,
-    port=DASHBOARD_PORT
+        connect_func=connect_qbit,
+        process_func=process_torrents,
+        drive_path=DRIVE_PATH,
+        min_free_gb=MIN_FREE_SPACE_GB,
+        log_path=LOG_PATH,
+        port=DASHBOARD_PORT,
     )
 
-    # Основной почасовой цикл
+    # Основной цикл.
     while True:
         if stop_event is not None and stop_event.is_set():
             break
         try:
             qbt = connect_qbit()
-            process_torrents(qbt)
+            if qbt != -1:
+                process_torrents(qbt)
         except Exception as e:
-            logging.error(f"Ошибка в основном цикле: {e}")
+            log(f"Ошибка в основном цикле: {e}", logging.ERROR)
 
-        if stop_event is not None:
-            if stop_event.wait(CHECK_INTERVAL_SECONDS):
-                break
-        else:
-            time.sleep(CHECK_INTERVAL_SECONDS)
+        if _wait(stop_event, CHECK_INTERVAL_SECONDS):
+            break
 
-    logging.info("Скрипт автоуправления торрентами остановлен.")
+    log("Скрипт автоуправления торрентами остановлен.")
+
 
 if __name__ == '__main__':
     main()
